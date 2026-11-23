@@ -920,11 +920,20 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
+    def _local(self) -> bool:
+        # From this Mac, and addressed to it by its own name. A web page can point a
+        # domain of its own at 127.0.0.1 ("DNS rebinding") to talk to us as if it were
+        # same-origin, but its requests still carry that domain in the Host header.
+        host = (self.headers.get("Host") or "").lower()
+        if not host.endswith("]"):  # "[::1]" has colons of its own
+            host = host.rsplit(":", 1)[0]
+        return self.client_address[0] in ("127.0.0.1", "::1") and host in ("127.0.0.1", "localhost", "[::1]")
+
     def _from_userscript(self) -> bool:
         # Bridge routes are for the browser on this Mac only. The custom header
         # can't be sent cross-origin without a CORS preflight (which we never
         # answer), so random web pages can't poke at the bridge either.
-        return self.client_address[0] in ("127.0.0.1", "::1") and self.headers.get("X-SC-Remote") == "1"
+        return self._local() and self.headers.get("X-SC-Remote") == "1"
 
     def _query(self, name: str, default=None):
         return parse_qs(urlparse(self.path).query).get(name, [default])[0]
@@ -932,7 +941,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         path = urlparse(self.path).path
         if path == "/sc-remote.user.js":
-            if self.client_address[0] not in ("127.0.0.1", "::1"):
+            if not self._local():
                 return self._send(403, "open this on the Mac itself", "text/plain")
             script = USERSCRIPT.read_text().replace("__PORT__", str(PORT))
             return self._send(200, script, "text/javascript; charset=utf-8")
