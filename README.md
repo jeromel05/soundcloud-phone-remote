@@ -8,6 +8,11 @@ your phone (same Wi-Fi) by scanning the QR code printed in the terminal.
 - Play/pause, next, previous, Mac volume
 - With the userscript: SoundCloud's **Next up** queue (tap a track to play it),
   tap/drag to seek, and like/unlike
+- **Search** (magnifier, with the userscript and a soundcloud.com tab open):
+  search all of SoundCloud, or filter your own likes, playlists and history.
+  Tap a track to play it now, or its ≡+ button to add it to Next up. Playlists,
+  albums and artists open to their tracks; tapping a track in a playlist plays
+  the playlist from there
 - **Embedded SoundCloud players** on other sites count as SoundCloud too, once
   you've pressed play in them (no likes there: the embed isn't signed in)
 - **Bandcamp** (with the userscript): track, artist, cover, seeking, and the
@@ -67,6 +72,11 @@ the userscript reaches the internal play manager inside the page; on Bandcamp it
 uses the page's player and track list. Either way it reports the player state to
 the server every second and runs commands from the phone. The server holds each
 report's reply until a command arrives (or a second passes), so taps act at once.
+Search runs in the soundcloud.com tab too: it asks SoundCloud's API the way the
+site does (signed in as you), and hands what you pick to the play manager as the
+site's own play and "Add to Next up" buttons do. Your likes, playlists and history
+are fetched once (the first time takes a few seconds for a big library) and then
+filtered as you type.
 In SoundCloud's embedded player (`w.soundcloud.com` iframes) the script talks to
 the embed's own, simpler play manager; an embed joins only after it has played,
 so a page full of embeds doesn't flood the remote.
@@ -97,6 +107,9 @@ The server switches between all of these automatically.
   Bandcamp's page layout. A site update can break it; the remote then falls back
   to basic mode.
 - Bandcamp pages on an artist's own domain (not `*.bandcamp.com`) aren't covered.
+- Search needs a soundcloud.com tab (an embedded player can't search). "Add to
+  Next up" queues after anything already in Next up, as on SoundCloud. Tracks
+  SoundCloud only previews for your account (Go+) are greyed out.
 - Basic mode uses macOS's private MediaRemote framework, which Apple may change.
 - VLC's scripting doesn't expose its playlist, so movies get no "Up next" list.
 - Headphones with wear detection (AirPods, Sennheiser Smart Pause, ...) pause

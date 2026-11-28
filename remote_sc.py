@@ -9,7 +9,8 @@ How it works
     The userscript talks to SoundCloud's / Bandcamp's own player inside the
     tab, so the phone gets the cover, the queue or album track list (tap a
     track to play it), seeking (tap/drag the progress bar) and, on SoundCloud,
-    the like button.
+    the like button and search (all of SoundCloud, or your likes, playlists and
+    history; play a result now or add it to Next up).
 
   Basic mode (no userscript, or no SoundCloud tab open)
     Buttons send macOS media-key events (play/pause, next, previous), which
@@ -79,7 +80,8 @@ except ImportError:
     def AXIsProcessTrusted():
         return True  # can't check; assume OK
 
-PORT = 8765
+DEFAULT_PORT = 8765
+PORT = DEFAULT_PORT
 
 # --- access token (persisted so a home-screen bookmark keeps working) --------
 TOKEN_FILE = Path.home() / ".sc_remote_token"
@@ -264,7 +266,14 @@ SITE_CMDS = {"soundcloud": ("playpause", "next", "prev", "seek", "play", "like")
              "bandcamp": ("playpause", "next", "prev", "seek", "play")}
 BRIDGE_SITES = tuple(SITE_CMDS)
 BRIDGE_CMDS = tuple({c for cmds in SITE_CMDS.values() for c in cmds})
-tabs = {}                 # tab id -> {"state", "seen", "since", "played", "acked"}
+# The phone's search sheet. These run in a soundcloud.com tab and answer with
+# data (results, or whether the track started), which comes back with the tab's
+# next report.
+ASK_CMDS = ("search", "open", "playnow", "playnext")
+SEARCH_SCOPES = ("all", "likes", "playlists", "history")
+ITEM_KINDS = ("track", "playlist", "system-playlist", "user")
+SYSTEM_URN = re.compile(r"soundcloud:system-playlists:[\w.:-]{1,200}")
+tabs = {}                 # tab id -> {"state", "seen", "since", "played", "acked", "replies"}
 pending = {}              # tab id -> [command, ...] waiting to be fetched
 bridge = threading.Condition()
 seq = itertools.count(1)
@@ -277,9 +286,15 @@ def site_of(state: dict) -> str:
 def bridge_report(tab: str, state: dict) -> None:
     now = time.time()
     with bridge:
-        t = tabs.setdefault(tab, {"since": now, "played": 0, "acked": 0})
+        t = tabs.setdefault(tab, {"since": now, "played": 0, "acked": 0, "replies": {}})
         if state.get("error") and state["error"] != t.get("error"):  # the userscript hit a problem in this tab
             print(f"!  A {site_of(state)} tab can't read its player: {state['error']}", flush=True)
+        replies = state.pop("replies", None)
+        for r in replies if isinstance(replies, list) else ():
+            if isinstance(r, dict) and isinstance(r.get("seq"), int) and isinstance(r.get("data"), dict):
+                t["replies"][r["seq"]] = r["data"]
+        while len(t["replies"]) > 20:  # answers nobody waited for (the phone gave up)
+            del t["replies"][min(t["replies"])]
         was = t.setdefault("was", {})  # titles it just left: Now Playing can still show them for a moment
         for x in (t.get("state", {}).get(k) for k in ("title", "doc")):
             if x and x not in (state.get("title"), state.get("doc")):
@@ -311,6 +326,15 @@ def active_tab(site: str = "soundcloud"):
     return max(live)[-1] if live else None
 
 
+def search_tab():
+    """The soundcloud.com tab to search in: the one used last. Embedded players
+    can't search (they aren't signed in), nor can Bandcamp. Call with `bridge` held."""
+    now = time.time()
+    live = [(v["played"], bool(v["state"].get("signedIn")), v["since"], k) for k, v in tabs.items()
+            if now - v["seen"] < BRIDGE_STALE and v["state"].get("search")]
+    return max(live)[-1] if live else None
+
+
 def bridge_debug() -> list:
     """What every connected tab last said (curl -H 'X-SC-Remote: 1' 127.0.0.1:8765/bridge/debug)."""
     now = time.time()
@@ -318,18 +342,39 @@ def bridge_debug() -> list:
         return [{"tab": k, "site": site_of(v["state"]), "ready": v["state"].get("ready"), "error": v["state"].get("error"),
                  "title": v["state"].get("title"), "doc": v["state"].get("doc"), "playing": v["state"].get("playing"),
                  "current": v["state"].get("current"), "queueLength": v["state"].get("queueLength"),
+                 "search": v["state"].get("search"), "signedIn": v["state"].get("signedIn"),
                  "seen_ago": round(now - v["seen"], 1), "played_ago": round(now - v["played"], 1) if v["played"] else None,
                  "connected_for": round(now - v["since"])} for k, v in tabs.items()]
 
 
-def bridge_command(tab: str, cmd: dict) -> None:
-    """Hand a command to a tab and wait (briefly) until it reports the result."""
+def bridge_command(tab: str, cmd: dict, wait: bool = True) -> None:
+    """Hand a command to a tab and (unless told not to) wait briefly until it
+    reports the result."""
     cmd["seq"] = n = next(seq)
     cmd["at"] = time.time()
     with bridge:
         pending.setdefault(tab, []).append(cmd)
         bridge.notify_all()
-        bridge.wait_for(lambda: tab not in tabs or tabs[tab]["acked"] >= n, timeout=2)
+        if wait:
+            bridge.wait_for(lambda: tab not in tabs or tabs[tab]["acked"] >= n, timeout=2)
+
+
+def pause_command(tab: str) -> dict:
+    """Pause a tab's player. Userscript 2.4+ has a real "pause"; older ones only
+    toggle, which resumes a player that has just stopped by itself. Call with `bridge` held."""
+    return {"cmd": "pause" if tabs[tab]["state"].get("canPause") else "playpause"}
+
+
+def bridge_ask(tab: str, cmd: dict, timeout: float = 15) -> dict:
+    """Hand a command to a tab and wait for its answer (search results, ...)."""
+    cmd["seq"] = n = next(seq)
+    cmd["at"] = time.time()
+    with bridge:
+        pending.setdefault(tab, []).append(cmd)
+        bridge.notify_all()
+        bridge.wait_for(lambda: tab not in tabs or n in tabs[tab]["replies"], timeout=timeout)
+        reply = tabs[tab]["replies"].pop(n, None) if tab in tabs else None
+    return reply if reply is not None else {"error": "The SoundCloud tab didn't answer. Reload it?"}
 
 
 def bridge_take(tab: str, wait: float = 0) -> list:
@@ -338,8 +383,9 @@ def bridge_take(tab: str, wait: float = 0) -> list:
         if wait:
             bridge.wait_for(lambda: pending.get(tab), timeout=wait)
         cmds = pending.pop(tab, [])
-    # a tab that was frozen shouldn't replay old taps (e.g. three "next"s) later
-    return [c for c in cmds if time.time() - c.pop("at") < 5]
+    # a tab that was frozen shouldn't replay old taps (e.g. three "next"s) later;
+    # a search is still wanted as long as bridge_ask waits for it
+    return [c for c in cmds if time.time() - c.pop("at") < (15 if c["cmd"] in ASK_CMDS else 5)]
 
 
 def bridge_status(tab: str) -> dict:
@@ -348,7 +394,7 @@ def bridge_status(tab: str) -> dict:
         s, seen = dict(t["state"]), t["seen"]
     if s.get("playing") and s.get("position") is not None:
         s["position"] = min(s.get("duration") or 1e9, s["position"] + time.time() - seen)
-    for k in ("ack", "ready", "error", "doc", "site", "playedAt"):
+    for k in ("ack", "ready", "error", "doc", "site", "playedAt", "search", "signedIn", "canPause"):
         s.pop(k, None)
     s.setdefault("title", "")  # nothing loaded yet
     s["app"] = SOURCE_NAMES[site_of(t["state"])]
@@ -519,6 +565,8 @@ def gather(fresh: bool = False) -> dict:
     with bridge:
         site_tabs = {site: active_tab(site) for site in BRIDGE_SITES}
         site_playing = {site: bool(t) and bool(tabs[t]["state"].get("playing")) for site, t in site_tabs.items()}
+        finder = search_tab()
+        signed_in = bool(finder) and bool(tabs[finder]["state"].get("signedIn"))
         # what the userscript tabs show, to recognise them again in macOS Now Playing
         known = {same_title(x) for v in tabs.values() if now - v["seen"] < BRIDGE_STALE
                  for x in (v["state"].get("title"), v["state"].get("doc"), *v.get("was", ())) if x}
@@ -536,7 +584,8 @@ def gather(fresh: bool = False) -> dict:
             note_playing("system", sysst.get("playing"))
     return {"tab": site_tabs["soundcloud"], "tabs": site_tabs, "vlc": v, "system": sysst, "raw": raw, "avail": avail,
             "volume": volume, "playing": dict(site_playing, vlc=bool(v.get("playing")),
-                                              system=bool(sysst and sysst.get("playing")))}
+                                              system=bool(sysst and sysst.get("playing"))),
+            "search": finder, "signedIn": signed_in}
 
 
 def chosen_source(g: dict):
@@ -560,6 +609,8 @@ def status(g=None) -> dict:
         src = "system"
     s["volume"] = g["volume"]
     s["source"] = src
+    s["search"] = bool(g["search"])  # a soundcloud.com tab is there to search in
+    s["signedIn"] = g["signedIn"]
     other = re.sub(r"^(Google|Microsoft) ", "", (g["system"] or {}).get("app") or "Now Playing")  # short pill: "Chrome"
     s["sources"] = [{"id": x, "playing": g["playing"][x], "name": SOURCE_NAMES.get(x) or other}
                     for x in g["avail"]]
@@ -630,7 +681,7 @@ button{position:relative;overflow:hidden;border:1px solid var(--edge);border-rad
   box-shadow:inset 0 1px 0 rgba(255,255,255,.45),0 6px 18px rgba(0,0,0,.35);
   -webkit-backdrop-filter:blur(14px) saturate(150%);backdrop-filter:blur(14px) saturate(150%)}
 button:active{transform:scale(.92);filter:brightness(1.3)}
-.row button:not(#like):not(#fs)::before{content:"";position:absolute;left:14%;right:14%;top:5%;height:44%;
+.row button:not(#like):not(#fs):not(#find)::before{content:"";position:absolute;left:14%;right:14%;top:5%;height:44%;
   border-radius:50%;background:linear-gradient(180deg,rgba(255,255,255,.55),rgba(255,255,255,0));pointer-events:none}
 button.big{width:min(96px,12.5svh);height:min(96px,12.5svh);border-color:rgba(255,255,255,.45);
   background:radial-gradient(120% 95% at 50% 0%,var(--acc2) 0%,var(--acc) 55%,color-mix(in srgb,var(--acc) 72%,#000) 100%);
@@ -638,13 +689,16 @@ button.big{width:min(96px,12.5svh);height:min(96px,12.5svh);border-color:rgba(25
 svg{position:relative;width:32px;height:32px;fill:currentColor;filter:drop-shadow(0 1px 1px rgba(0,0,0,.3))}
 .vol button,#like{width:min(56px,7.5svh);height:min(56px,7.5svh);font-size:28px;line-height:1}
 #vol{min-width:56px;text-align:center;color:var(--mut);font-variant-numeric:tabular-nums}
-#like,#fs{display:none;background:none;border:0;box-shadow:none;-webkit-backdrop-filter:none;backdrop-filter:none;color:var(--mut)}
-#like svg,#fs svg{width:26px;height:26px}
+#like,#fs,#find{display:none;background:none;border:0;box-shadow:none;-webkit-backdrop-filter:none;backdrop-filter:none;color:var(--mut)}
+#like svg,#fs svg,#find svg{width:26px;height:26px}
 #like.on{color:var(--acc)}
 #fs.on{color:var(--acc2)}
-.sc #like,.vlc #fs{display:grid}
+.sc #like,.vlc #fs,.cansearch #find{display:grid}
 .sc .vol::after,.vlc .vol::after{content:"";width:min(56px,7.5svh)}  /* balances the like/fullscreen button */
 .sc.nolike #like,.sc.nolike .vol::after{display:none}  /* SoundCloud's embedded player can't like */
+.cansearch .vol::after{display:none}  /* search sits on the right instead... */
+.cansearch .vol::before{content:"";width:min(56px,7.5svh)}  /* ...balanced by like/fullscreen, or by this */
+.cansearch.sc:not(.nolike) .vol::before,.cansearch.vlc .vol::before{display:none}
 #back,#fwd{display:none}
 .vlc #back,.vlc #fwd{display:grid}
 .vlc #prev,.vlc #next{display:none}
@@ -688,23 +742,77 @@ body.off #stopped{display:flex}
 .hasq #upnext{display:block}
 #upnext h2{font-size:13px;color:var(--mut);letter-spacing:.12em;text-transform:uppercase;
   font-weight:600;margin:0 8px 8px}
-#queue{list-style:none;margin:0;padding:0}
-#queue li{display:flex;align-items:center;gap:12px;padding:8px;border-radius:12px;cursor:pointer}
-#queue li:active{background:rgba(255,255,255,.10)}
-#queue li.cur{background:color-mix(in srgb,var(--acc) 20%,transparent);box-shadow:inset 0 1px 0 rgba(255,255,255,.15)}
-#queue li.past{opacity:.45}
-#queue img{width:44px;height:44px;border-radius:8px;object-fit:cover;flex:none;background:var(--glass);
+.tracks{list-style:none;margin:0;padding:0}
+.tracks li{display:flex;align-items:center;gap:12px;padding:8px;border-radius:12px;cursor:pointer}
+.tracks li:active{background:rgba(255,255,255,.10)}
+.tracks li.cur{background:color-mix(in srgb,var(--acc) 20%,transparent);box-shadow:inset 0 1px 0 rgba(255,255,255,.15)}
+.tracks li.past{opacity:.45}
+.tracks img{width:44px;height:44px;border-radius:8px;object-fit:cover;flex:none;background:var(--glass);
   border:1px solid rgba(255,255,255,.14)}
-#queue .num{width:44px;height:44px;border-radius:8px;flex:none;display:grid;place-items:center;font-size:15px;
+.tracks .num{width:44px;height:44px;border-radius:8px;flex:none;display:grid;place-items:center;font-size:15px;
   color:var(--mut);font-variant-numeric:tabular-nums;background:var(--glass);border:1px solid rgba(255,255,255,.14)}
-#queue li.cur .num{color:var(--acc2)}
-#queue div:not(.num){min-width:0;flex:1}
-#queue b,#queue span{display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-#queue b{font-weight:500}
-#queue li.cur b{color:var(--acc2)}
-#queue span,#queue time{color:var(--mut);font-size:13px}
-#queue time{font-variant-numeric:tabular-nums}
+.tracks li.cur .num{color:var(--acc2)}
+.tracks div:not(.num){min-width:0;flex:1}
+.tracks b,.tracks span{display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.tracks b{font-weight:500}
+.tracks li.cur b{color:var(--acc2)}
+.tracks span,.tracks time{color:var(--mut);font-size:13px}
+.tracks time{font-variant-numeric:tabular-nums}
+.tracks li.nextup span{color:var(--acc2)}
 #more{color:var(--mut);font-size:13px;text-align:center;padding:12px}
+/* search sheet: covers the player; results look like the Up next list */
+#sheet{position:fixed;inset:0;z-index:5;display:none;flex-direction:column;
+  background:linear-gradient(180deg,color-mix(in srgb,var(--sky) 94%,transparent),rgba(4,13,21,.97));
+  -webkit-backdrop-filter:blur(20px) saturate(140%);backdrop-filter:blur(20px) saturate(140%)}
+body.finding #sheet{display:flex}
+body.finding{overflow:hidden}
+#shead{display:flex;align-items:center;gap:6px;padding:calc(10px + env(safe-area-inset-top)) 10px 8px}
+#sheet button{width:auto;height:auto;border-radius:999px;font:inherit;-webkit-backdrop-filter:none;backdrop-filter:none}
+#fback{display:none;padding:6px 8px;border:0;background:none;box-shadow:none;color:var(--acc2)}
+#fback svg{width:26px;height:26px}
+.drilled #fback{display:grid}
+#fform{flex:1;position:relative;margin:0}
+#fq{width:100%;font:inherit;font-size:16px;color:var(--fg);padding:10px 14px 10px 38px;border-radius:999px;outline:none;
+  border:1px solid var(--edge);background:rgba(255,255,255,.10);box-shadow:inset 0 1px 3px rgba(0,0,0,.35);-webkit-appearance:none;appearance:none}
+#fq:focus{border-color:color-mix(in srgb,var(--acc2) 70%,#fff)}
+#fq::placeholder{color:var(--mut)}
+#fform svg{position:absolute;left:12px;top:50%;width:18px;height:18px;margin-top:-9px;color:var(--mut)}
+#fdone{padding:8px 10px;border:0;background:none;box-shadow:none;color:var(--acc2);font-weight:600}
+#scopes{display:flex;gap:6px;padding:0 12px 8px;overflow-x:auto;scrollbar-width:none;flex:none}
+#scopes::-webkit-scrollbar{display:none}
+.drilled #scopes{display:none}
+#scopes button{padding:6px 13px;font-size:13px;flex:none;color:var(--mut);box-shadow:inset 0 1px 0 rgba(255,255,255,.3)}
+#scopes button.on{color:#fff;font-weight:600;border-color:rgba(255,255,255,.45);
+  background:linear-gradient(180deg,var(--acc2),var(--acc) 55%,color-mix(in srgb,var(--acc) 80%,#000))}
+#fbody{flex:1;overflow-y:auto;-webkit-overflow-scrolling:touch;overscroll-behavior:contain;
+  padding:0 8px calc(16px + env(safe-area-inset-bottom))}
+#fhead{display:none;align-items:center;gap:14px;padding:6px 8px 14px}
+.drilled #fhead{display:flex}
+#fart{width:92px;height:92px;border-radius:12px;object-fit:cover;flex:none;background:var(--glass);border:1px solid var(--edge)}
+#fart:not([src]){visibility:hidden}
+#fhead div{min-width:0;flex:1}
+#ftitle{font-size:18px;font-weight:600;line-height:1.25;overflow-wrap:anywhere;
+  display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+#fsub{color:var(--mut);font-size:13px;margin-top:3px}
+#facts{display:flex;gap:8px;margin-top:10px}
+#facts button{padding:7px 14px;font-size:14px;font-weight:600}
+#fplay{color:#fff;border-color:rgba(255,255,255,.45);
+  background:linear-gradient(180deg,var(--acc2),var(--acc) 55%,color-mix(in srgb,var(--acc) 80%,#000))}
+.tracks li.off{opacity:.45}
+.tracks li.busy{animation:busy 1s ease-in-out infinite}
+@keyframes busy{50%{background:rgba(255,255,255,.12)}}
+.tracks .add{flex:none;width:38px;height:38px;padding:0;display:grid;place-items:center;font-size:22px;line-height:1;color:var(--fg);
+  box-shadow:inset 0 1px 0 rgba(255,255,255,.35)}
+.tracks .add svg{width:22px;height:22px}
+.tracks .go{flex:none;color:var(--mut);font-size:24px;font-style:normal;padding:0 8px}
+#fmsg{color:var(--mut);text-align:center;font-size:14px;padding:18px 12px}
+#fmsg:empty{display:none}
+#fmore{display:block;margin:8px auto 0;padding:8px 18px;font-size:14px;color:var(--fg)}
+#toast{position:fixed;left:50%;bottom:calc(28px + env(safe-area-inset-bottom));z-index:9;max-width:calc(100% - 32px);
+  transform:translate(-50%,16px);opacity:0;pointer-events:none;transition:opacity .2s,transform .2s;
+  padding:10px 18px;border-radius:999px;font-size:14px;text-align:center;border:1px solid var(--edge);
+  background:rgba(20,50,72,.92);box-shadow:0 8px 24px rgba(0,0,0,.4)}
+#toast.on{opacity:1;transform:translate(-50%,0)}
 </style></head><body>
 <main id="player">
 <nav id="srcs"></nav>
@@ -725,13 +833,31 @@ body.off #stopped{display:flex}
   <button onclick="send('voldown')" aria-label="Volume down">&minus;</button>
   <div id="vol">&ndash;</div>
   <button onclick="send('volup')" aria-label="Volume up">+</button>
+  <button id="find" onclick="openFind()" aria-label="Search SoundCloud"><svg viewBox="0 0 24 24"><path d="M15.5 14h-.79l-.28-.27A6.47 6.47 0 0 0 16 9.5 6.5 6.5 0 1 0 9.5 16c1.61 0 3.09-.59 4.23-1.57l.27.28v.79l5 4.99L20.49 19l-4.99-5zm-6 0C7.01 14 5 11.99 5 9.5S7.01 5 9.5 5 14 7.01 14 9.5 11.99 14 9.5 14z"/></svg></button>
 </div>
 <div id="err"></div>
 <div id="hint"></div>
 <button id="stop" onclick="stopRemote()">Stop remote</button>
 </main>
 <div id="stopped"><b>Remote stopped</b><p>The Mac can go to sleep now.<br>Start the script again to reconnect.</p></div>
-<section id="upnext"><h2 id="qhead">Up next</h2><ol id="queue"></ol><div id="more"></div></section>
+<section id="upnext"><h2 id="qhead">Up next</h2><ol id="queue" class="tracks"></ol><div id="more"></div></section>
+<section id="sheet" aria-label="Search SoundCloud">
+<header id="shead">
+  <button id="fback" onclick="history.back()" aria-label="Back"><svg viewBox="0 0 24 24"><path d="M15.4 7.4 14 6l-6 6 6 6 1.4-1.4L10.8 12z"/></svg></button>
+  <form id="fform" role="search" action="#"><svg viewBox="0 0 24 24"><path d="M15.5 14h-.79l-.28-.27A6.47 6.47 0 0 0 16 9.5 6.5 6.5 0 1 0 9.5 16c1.61 0 3.09-.59 4.23-1.57l.27.28v.79l5 4.99L20.49 19l-4.99-5zm-6 0C7.01 14 5 11.99 5 9.5S7.01 5 9.5 5 14 7.01 14 9.5 11.99 14 9.5 14z"/></svg>
+    <input id="fq" type="search" enterkeyhint="search" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" placeholder="Search SoundCloud"></form>
+  <button id="fdone" onclick="closeFind()">Done</button>
+</header>
+<nav id="scopes"><button data-scope="all">SoundCloud</button><button data-scope="likes">Likes</button><button data-scope="playlists">Playlists</button><button data-scope="history">History</button></nav>
+<div id="fbody">
+  <div id="fhead"><img id="fart" alt="" onerror="this.removeAttribute('src')"><div><div id="ftitle"></div><div id="fsub"></div>
+    <div id="facts"><button id="fplay">&#9654; Play</button><button id="fnext">+ Next up</button></div></div></div>
+  <ol id="flist" class="tracks"></ol>
+  <div id="fmsg"></div>
+  <button id="fmore" onclick="runFind(true)">Show more</button>
+</div>
+</section>
+<div id="toast" role="status"></div>
 <script>
 const T = new URLSearchParams(location.search).get('t') || '';
 const $ = id => document.getElementById(id);
@@ -765,7 +891,7 @@ function tick(){
 }
 function renderQueue(s){
   const q = s.queue || [];
-  const key = JSON.stringify([s.current, s.queueLength, q.map(t => [t.id, t.title])]);
+  const key = JSON.stringify([s.current, s.queueLength, q.map(t => [t.id, t.title, t.next])]);
   if (key === queueKey) return;
   queueKey = key;
   const ol = $('queue'); ol.textContent = '';
@@ -773,6 +899,7 @@ function renderQueue(s){
     const li = document.createElement('li');
     if (t.index === s.current) li.className = 'cur';
     else if (t.index < s.current) li.className = 'past';
+    else if (t.next) li.className = 'nextup';  // queued from the search sheet (or SoundCloud's "Add to Next up")
     let img;
     if (!t.art && t.num) {  // Bandcamp: every track shares the album cover, so show its number
       img = document.createElement('div'); img.className = 'num'; img.textContent = t.num;
@@ -782,7 +909,8 @@ function renderQueue(s){
     }
     const d = document.createElement('div');
     const b = document.createElement('b'); b.textContent = t.title || '…';
-    const a = document.createElement('span'); a.textContent = t.artist || '';
+    const a = document.createElement('span');
+    a.textContent = li.className === 'nextup' ? 'Next up · ' + (t.artist || '') : t.artist || '';
     d.append(b, a);
     const tm = document.createElement('time'); tm.textContent = t.duration ? fmt(t.duration) : '';
     li.append(img, d, tm);
@@ -811,6 +939,7 @@ function show(s){
     $('pp').setAttribute('d', s.playing ? PAUSE : PLAY);
     $('like').classList.toggle('on', !!s.liked);
     document.body.classList.toggle('nolike', s.liked === null);
+    document.body.classList.toggle('cansearch', !!s.search);
     $('fs').classList.toggle('on', !!s.fullscreen);
     $('hint').textContent = source() === 'system' ? 'Basic mode \u00b7 open SoundCloud in a browser with the userscript for the queue & seeking'
       : (hasQueue() && s.autoplay && s.autoplay !== 'allowed' && !s.playing) ? 'The browser is blocking playback \u00b7 click the ' + s.app + ' tab once, or allow autoplay for ' + s.app.toLowerCase() + '.com'
@@ -826,18 +955,19 @@ function show(s){
   }
   $('err').textContent = s.error || '';
 }
-async function call(path, opts, params){
+async function call(path, opts, params, wait){
   // give up after 5s: a sleeping Mac never answers, and hung requests would pile up
-  const ctl = new AbortController(), timer = setTimeout(() => ctl.abort(), 5000);
+  const ctl = new AbortController(), timer = setTimeout(() => ctl.abort(), wait || 5000);
   const tap = !!opts;
   if (tap) { epoch++; acting++; }
   const mine = epoch;
   try {
     const r = await fetch(path + '?t=' + encodeURIComponent(T) + (params ? '&' + params : ''), Object.assign({signal: ctl.signal}, opts));
-    if (r.status === 403) return $('err').textContent = 'Bad link - rescan the QR code';
+    if (r.status === 403) return {error: $('err').textContent = 'Bad link - rescan the QR code'};
     const s = await r.json();
-    if (mine !== epoch || (!tap && acting)) return;  // asked before the latest tap: don't let it undo that
+    if (mine !== epoch || (!tap && acting)) return s;  // asked before the latest tap: don't let it undo that
     show(s);  // clears the message below once the Mac is back
+    return s;
   } catch(e){ if (mine === epoch) $('err').textContent = 'Can\u2019t reach the Mac (asleep?) \u00b7 retrying\u2026'; }
   finally { clearTimeout(timer); if (tap) acting--; }
 }
@@ -890,6 +1020,183 @@ $('prog').addEventListener('pointerup', e => {
   send('seek', 'pos=' + p.toFixed(1));
 });
 $('prog').addEventListener('pointercancel', () => { dragging = null; tick(); });
+
+// --- search sheet: find something on SoundCloud, or in your likes, playlists or
+// history, and play it now or add it to Next up. The browser tab does the
+// searching; a playlist or artist opens to its tracks. Back (gesture or button)
+// steps out of a playlist, then closes the sheet.
+const SCOPE_HINTS = {all: 'Search SoundCloud', likes: 'Filter your likes', playlists: 'Filter your playlists',
+                     history: 'Filter your history'};
+const LIST_NAMES = {likes: 'likes', playlists: 'playlists', history: 'history'};
+const F = {scope: localStorage.getItem('scScope') || 'all', q: '', items: [], more: false, open: null, timer: 0, retry: 0, scroll: 0};
+if (!SCOPE_HINTS[F.scope]) F.scope = 'all';
+let findSeq = 0, toastTimer = 0;
+const depth = () => (history.state && history.state.find) || 0;
+if (depth()) history.replaceState(null, '');  // reloaded with the sheet open
+const ADD_ICON = '<svg viewBox="0 0 24 24"><path d="M14 10H3v2h11v-2zm0-4H3v2h11V6zm4 8v-4h-2v4h-4v2h4v4h2v-4h4v-2h-4zM3 16h7v-2H3v2z"/></svg>';
+
+function toast(msg){
+  const t = $('toast'); t.textContent = msg; t.classList.add('on');
+  clearTimeout(toastTimer); toastTimer = setTimeout(() => t.classList.remove('on'), 2400);
+}
+async function ask(cmd, params){  // search / open: answers with results, not the player's status
+  const ctl = new AbortController(), timer = setTimeout(() => ctl.abort(), 20000);
+  try {
+    const r = await fetch('/api/' + cmd + '?t=' + encodeURIComponent(T) + '&' + params, {method: 'POST', signal: ctl.signal});
+    if (r.status === 403) return {error: 'Bad link - rescan the QR code'};
+    return await r.json();
+  } catch (e) { return {error: 'Can’t reach the Mac'}; }
+  finally { clearTimeout(timer); }
+}
+const ref = it => 'kind=' + encodeURIComponent(it.kind) + '&id=' + encodeURIComponent(it.id);
+
+function openFind(){
+  if (navigator.vibrate) navigator.vibrate(10);
+  document.body.classList.add('finding');
+  if (!depth()) history.pushState({find: 1}, '');
+  renderScopes();
+  $('fq').focus();  // inside the tap, so the phone's keyboard comes up
+  if (!F.items.length) runFind();
+}
+function closeFind(){
+  const d = depth();
+  if (d) history.go(-d); else hideFind();
+}
+function hideFind(){
+  document.body.classList.remove('finding', 'drilled');
+  $('fq').blur();
+  F.open = null;
+}
+addEventListener('popstate', () => {
+  const d = depth();
+  if (!d) return hideFind();
+  if (d === 1 && F.open) { F.open = null; renderFind(); $('fbody').scrollTop = F.scroll; }
+});
+function renderScopes(){
+  for (const b of $('scopes').children) b.classList.toggle('on', b.dataset.scope === F.scope);
+  $('fq').placeholder = SCOPE_HINTS[F.scope];
+}
+$('scopes').onclick = e => {
+  const b = e.target.closest('button');
+  if (!b || b.dataset.scope === F.scope) return;
+  F.scope = b.dataset.scope; localStorage.setItem('scScope', F.scope);
+  F.items = []; F.more = false;
+  renderScopes(); renderFind(); runFind();
+};
+$('fq').addEventListener('input', () => {
+  F.q = $('fq').value;
+  if (F.open) { F.open = null; renderFind(); history.back(); }  // typing goes back to the results
+  clearTimeout(F.timer);
+  F.timer = setTimeout(runFind, F.scope === 'all' ? 350 : 120);  // your own lists filter in the tab, quickly
+});
+$('fform').onsubmit = e => { e.preventDefault(); $('fq').blur(); clearTimeout(F.timer); runFind(); };
+
+async function runFind(more){
+  const n = ++findSeq, q = F.q.trim(), scope = F.scope;
+  clearTimeout(F.retry);
+  if (scope === 'all' && !q) { F.items = []; F.more = false; return renderFind('Tracks, playlists, albums and artists'); }
+  const slow = setTimeout(() => { if (n === findSeq && !more && !F.open) renderFind(scope === 'all' ? 'Searching…' : 'Loading…'); }, 400);
+  const r = await ask('search', 'scope=' + scope + '&q=' + encodeURIComponent(q) + '&offset=' + (more ? F.items.length : 0));
+  clearTimeout(slow);
+  if (n !== findSeq) return;  // a newer search is on its way
+  if (r.error) {
+    if (more) return toast(r.error);
+    F.items = []; F.more = false;
+    return F.open || renderFind(r.error);
+  }
+  F.items = more ? F.items.concat(r.items || []) : r.items || [];
+  F.more = !!r.more;
+  let msg = '';
+  if (r.partial) {  // the tab is still fetching your list: show what it has, ask again shortly
+    msg = 'Loading your ' + LIST_NAMES[scope] + '… ' + (r.loaded || 0) + ' so far';
+    F.retry = setTimeout(() => { if (n === findSeq) runFind(); }, 1500);
+  } else if (!F.items.length) msg = q ? 'Nothing found' : 'Nothing here yet';
+  if (F.open) return;
+  renderFind(msg);
+  if (!more && !r.partial) $('fbody').scrollTop = 0;
+}
+
+function renderFind(msg){
+  const o = F.open, ol = $('flist');
+  document.body.classList.toggle('drilled', !!o);
+  ol.textContent = '';
+  if (o) {
+    const it = o.it, d = o.data || {};
+    const big = safeImg((d.art || it.art || '').replace('-t120x120.', '-t300x300.'));
+    if (big) $('fart').src = big; else $('fart').removeAttribute('src');
+    $('fart').style.borderRadius = it.kind === 'user' ? '50%' : '';
+    $('ftitle').textContent = d.title || it.title;
+    $('fsub').textContent = [d.artist || it.artist, d.note || it.note].filter(Boolean).join(' · ');
+    $('facts').style.display = it.kind === 'user' ? 'none' : '';
+  }
+  const items = o ? (o.data && o.data.items) || [] : F.items;
+  const within = o && o.it.kind !== 'user' ? o.it : null;  // tracks in a playlist play on through it
+  for (const it of items) ol.append(row(it, within));
+  $('fmsg').textContent = msg || '';
+  $('fmore').style.display = !o && F.more && !msg ? '' : 'none';
+}
+function row(it, within){
+  const li = document.createElement('li');
+  if (it.playable === false) li.className = 'off';
+  const img = document.createElement('img'); img.loading = 'lazy'; img.alt = '';
+  const src = safeImg(it.art); if (src) img.src = src;
+  if (it.kind === 'user') img.style.borderRadius = '50%';
+  const d = document.createElement('div');
+  const b = document.createElement('b'); b.textContent = it.title || '…';
+  const a = document.createElement('span'); a.textContent = [it.artist, it.note].filter(Boolean).join(' · ');
+  d.append(b, a);
+  li.append(img, d);
+  if (it.kind === 'track') {
+    const tm = document.createElement('time'); tm.textContent = it.duration ? fmt(it.duration) : '';
+    li.append(tm);
+  }
+  if (it.kind === 'user') {
+    const go = document.createElement('i'); go.className = 'go'; go.textContent = '›';
+    li.append(go);
+  } else if (it.playable !== false) {
+    const add = document.createElement('button'); add.className = 'add'; add.innerHTML = ADD_ICON;
+    add.setAttribute('aria-label', 'Add to Next up');
+    add.onclick = e => { e.stopPropagation(); queueNext(it, li); };
+    li.append(add);
+  }
+  li.onclick = () => it.kind === 'track' ? playNow(it, within, li) : openItem(it);
+  return li;
+}
+async function openItem(it){
+  if (navigator.vibrate) navigator.vibrate(10);
+  F.scroll = $('fbody').scrollTop;
+  const o = F.open = {it, data: null};
+  history.pushState({find: 2}, '');
+  $('fq').blur();
+  renderFind('Loading…');
+  $('fbody').scrollTop = 0;
+  const r = await ask('open', ref(it));
+  if (F.open !== o) return;  // already gone back
+  if (r.error) return renderFind(r.error);
+  o.data = r;
+  renderFind((r.items || []).length ? '' : 'No tracks');
+}
+async function playNow(it, within, li){
+  if (it.playable === false) return toast(it.note === 'Preview only' ? 'SoundCloud only has a preview of that' : 'That isn’t available');
+  if (navigator.vibrate) navigator.vibrate(10);
+  if (li) li.classList.add('busy');
+  let p = ref(it);
+  if (within && it.kind === 'track') p += '&inKind=' + encodeURIComponent(within.kind) + '&in=' + encodeURIComponent(within.id);
+  const s = await call('/api/playnow', {method: 'POST'}, p, 20000);
+  if (li) li.classList.remove('busy');
+  if (!s) return toast('Can’t reach the Mac');
+  if (s.error) return toast(s.error);
+  closeFind();
+}
+async function queueNext(it, li){
+  if (navigator.vibrate) navigator.vibrate(10);
+  if (li) li.classList.add('busy');
+  const s = await call('/api/playnext', {method: 'POST'}, ref(it), 20000);
+  if (li) li.classList.remove('busy');
+  toast(!s ? 'Can’t reach the Mac' : s.error || s.notice || 'Added to Next up');
+}
+$('fplay').onclick = () => { if (F.open) playNow(F.open.it, null, null); };
+$('fnext').onclick = () => { if (F.open) queueNext(F.open.it, null); };
 
 let stopped = false;
 let polling = false;
@@ -944,6 +1251,8 @@ class Handler(BaseHTTPRequestHandler):
             if not self._local():
                 return self._send(403, "open this on the Mac itself", "text/plain")
             script = USERSCRIPT.read_text().replace("__PORT__", str(PORT))
+            if PORT != DEFAULT_PORT:  # a test server's script installs beside the normal one
+                script = re.sub(r"(// @name +.*)", rf"\1 (port {PORT})", script, count=1)
             return self._send(200, script, "text/javascript; charset=utf-8")
         if path == "/bridge/commands":
             if not self._from_userscript():
@@ -991,6 +1300,8 @@ class Handler(BaseHTTPRequestHandler):
         cmd = path.removeprefix("/api/")
         if cmd == "shutdown":
             return self._shutdown()
+        if cmd in ASK_CMDS:
+            return self._ask(cmd)
         if cmd in ("volup", "voldown"):
             with volume_lock:
                 v = gather()["volume"]
@@ -1051,13 +1362,89 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(400, json.dumps({"error": "bad parameters"}))
         self._send(200, json.dumps(status(gather(fresh=not tab))))  # a userscript tab has already reported back
 
+    def _text(self, name: str, default: str = "") -> str:
+        return parse_qs(urlparse(self.path).query).get(name, [default])[0]
+
+    def _item(self, kind_param: str, id_param: str) -> dict:
+        """A search result the phone points at: {"kind", "id"}. Raises ValueError."""
+        kind = self._text(kind_param)
+        if kind not in ITEM_KINDS:
+            raise ValueError(kind)
+        ident = self._text(id_param)
+        if kind == "system-playlist":  # SoundCloud's own mixes go by URN
+            if not SYSTEM_URN.fullmatch(ident):
+                raise ValueError(ident)
+            return {"kind": kind, "id": ident}
+        if not ident.isdigit():
+            raise ValueError(ident)
+        return {"kind": kind, "id": int(ident)}
+
+    ASK_KINDS = {"open": ("playlist", "system-playlist", "user"),
+                 "playnow": ("track", "playlist", "system-playlist"),
+                 "playnext": ("track", "playlist", "system-playlist")}
+
+    def _ask_command(self, cmd: str) -> dict:
+        if cmd == "search":
+            scope = self._text("scope", "all")
+            if scope not in SEARCH_SCOPES:
+                raise ValueError(scope)
+            return {"cmd": cmd, "scope": scope, "q": self._text("q")[:200],
+                    "offset": max(0, min(10000, int(self._text("offset", "0"))))}
+        c = dict(self._item("kind", "id"), cmd=cmd)
+        if c["kind"] not in self.ASK_KINDS[cmd]:
+            raise ValueError(c["kind"])
+        if cmd == "playnow" and self._text("inKind"):  # a track tapped inside a playlist
+            within = self._item("inKind", "in")
+            if c["kind"] != "track" or within["kind"] not in ("playlist", "system-playlist"):
+                raise ValueError(within["kind"])
+            c.update({"inKind": within["kind"], "in": within["id"]})
+        return c
+
+    def _ask(self, cmd: str):
+        """The search sheet: search, open a playlist or artist, play a result now or next."""
+        try:
+            c = self._ask_command(cmd)
+        except (TypeError, ValueError):
+            return self._send(400, json.dumps({"error": "bad parameters"}))
+        with bridge:
+            tab = search_tab()
+        if not tab:
+            return self._send(409, json.dumps({"error": "Open soundcloud.com in the browser to search"}))
+        reply = bridge_ask(tab, c)
+        if cmd in ("search", "open"):
+            return self._send(200, json.dumps(reply))
+        if cmd == "playnow" and not reply.get("error"):
+            # The phone shows this tab from now on (even if the browser blocks the
+            # start), and no embedded SoundCloud player keeps playing over it.
+            # Other soundcloud.com tabs stop by themselves (SoundCloud plays in one
+            # tab at a time), but their reports can still say "playing" for a
+            # moment, so only ever send a real "pause", never a toggle: a toggle
+            # would restart them, and SoundCloud would then stop this one.
+            now = time.time()
+            with bridge:
+                if tab in tabs:
+                    tabs[tab]["played"] = now
+                focus["src"] = "soundcloud"
+                others = [k for k, v in tabs.items() if k != tab and now - v["seen"] < BRIDGE_STALE
+                          and site_of(v["state"]) == "soundcloud" and v["state"].get("playing")
+                          and v["state"].get("canPause")]
+            for k in others:
+                bridge_command(k, {"cmd": "pause"}, wait=False)
+        s = status()
+        for k in ("error", "notice"):
+            if reply.get(k):
+                s[k] = str(reply[k])
+        return self._send(200, json.dumps(s))
+
     def _shutdown(self):
         """The phone's "Stop remote": pause whatever plays (a Mac playing audio
         won't sleep), reply, then end serve_forever() - same as Ctrl+C."""
         g = gather(fresh=True)
         for site in BRIDGE_SITES:
             if g["playing"][site]:
-                bridge_command(g["tabs"][site], {"cmd": "playpause"})
+                with bridge:
+                    c = pause_command(g["tabs"][site]) if g["tabs"][site] in tabs else {"cmd": "playpause"}
+                bridge_command(g["tabs"][site], c)
         if g["playing"]["vlc"]:
             vlc("pause")
         if g["playing"]["system"] and AXIsProcessTrusted():

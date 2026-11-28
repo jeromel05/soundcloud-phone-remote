@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         SC Remote bridge
 // @namespace    sc-remote.local
-// @version      2.2
-// @description  Lets remote_sc.py show SoundCloud and Bandcamp on your phone and control playback.
+// @version      2.4
+// @description  Lets remote_sc.py show SoundCloud and Bandcamp on your phone, control playback and search SoundCloud.
 // @match        https://soundcloud.com/*
 // @match        https://w.soundcloud.com/player/*
 // @match        https://bandcamp.com/*
@@ -25,11 +25,14 @@
  *  - The rest runs in the userscript sandbox and relays between the page and the
  *    local remote_sc.py server (GM_xmlhttpRequest isn't subject to the page's CORS).
  * They only exchange JSON strings via DOM events, which works the same in
- * Violentmonkey, Tampermonkey and Greasemonkey, in Firefox and Chrome.
+ * Violentmonkey, Tampermonkey and Greasemonkey, in Firefox and Chrome. The event
+ * names carry the server's port, so a test copy of the script talking to another
+ * port can run in the same tab without the two answering each other's events.
  */
 
 function pageMain() {
   'use strict';
+  const EV = 'scremote__PORT__';
   let req = null, pm = null;
   const WIDGET = location.hostname === 'w.soundcloud.com';  // the embedded player
   const isMain = e => typeof e.toggleCurrent === 'function' && typeof e.getQueue === 'function'
@@ -97,6 +100,7 @@ function pageMain() {
     const opts = { userAction: true };
     const sounds = Array.from(p.getSounds() || []), sound = p.getCurrentSound();
     if (c.cmd === 'playpause') p.toggle(sound, opts);
+    else if (c.cmd === 'pause') { if (sound && p.isPlaying()) p.toggle(sound, opts); }
     else if (c.cmd === 'next') p.playNext();
     else if (c.cmd === 'prev') {
       // a single mix has nothing before it: back to the start, like SoundCloud's own button
@@ -125,7 +129,8 @@ function pageMain() {
       autoplay: autoplay(),
       current,
       queueLength: models.length,
-      queue: models.slice(start, start + 60).map((it, k) => Object.assign(track(it.sound), { index: start + k })),
+      queue: models.slice(start, start + 60).map((it, k) => Object.assign(track(it.sound), { index: start + k },
+                                                                         it.explicit ? { next: true } : {})),  // added with "Next up"
     };
     const sound = p.getCurrentSound();
     if (sound) {
@@ -145,6 +150,7 @@ function pageMain() {
     if (WIDGET) return widgetRun(p, c);
     const opts = { userInitiated: true };
     if (c.cmd === 'playpause') p.toggleCurrent(opts);
+    else if (c.cmd === 'pause') { if (p.isPlaying()) p.pauseCurrent(opts); }  // never a toggle: safe to send twice
     else if (c.cmd === 'next') p.playNext(opts);
     else if (c.cmd === 'prev') p.playPrev(opts);
     else if (c.cmd === 'seek') { const ms = Math.max(0, c.pos * 1000); p.seekCurrentTo(() => ms); }
@@ -156,26 +162,288 @@ function pageMain() {
     } else if (c.cmd === 'like') {
       const b = document.querySelector('.playbackSoundBadge__like');
       if (b) b.click();
+      if (lists.likes) lists.likes.stale = true;  // reload the likes at the next search
     }
   }
+
+  // --- search & library: the phone's search sheet (main site only) -----------
+  // Results come from SoundCloud's API (api-v2), asked the way the site asks it:
+  // its client id, plus the signed-in user's token. Tracks are then handed to the
+  // play manager as SoundCloud's own models, exactly as its play / "Add to Next up"
+  // buttons do. Model modules are found by their shape, as the play manager is.
+  let mods = null;
+  function modules() {
+    if (mods) return mods;
+    if (WIDGET || !playManager() || !req) return null;
+    const f = {};
+    const get = (e, k) => { try { return e.get(k); } catch (err) { return null; } };
+    for (const m of Object.values(req.c)) {
+      for (const e of [m && m.exports, m && m.exports && m.exports.default]) {
+        if (!e) continue;
+        if (typeof e === 'function' && e.prototype) {
+          const t = e.prototype.resource_type;
+          if (t === 'sound' && !f.Sound) f.Sound = e;
+          else if (t === 'playlist' && !f.Playlist) f.Playlist = e;
+          else if (t === 'system-playlist' && !f.SystemPlaylist) f.SystemPlaylist = e;
+        } else if (typeof e === 'object') {
+          if (!f.auth && typeof e.isLoggedIn === 'function' && typeof e.getAuthToken === 'function'
+              && typeof e.currentUserId === 'function') f.auth = e;
+          else if (!f.config && typeof e.get === 'function' && typeof e.set === 'function'
+                   && /^https:\/\/api-v2\./.test(get(e, 'api_v2_host')) && typeof get(e, 'client_id') === 'string') f.config = e;
+        }
+      }
+    }
+    if (f.Sound && f.Playlist && f.auth && f.config) mods = f;
+    return mods;
+  }
+
+  async function api(path, params) {
+    const m = modules();
+    const base = new URL(m.config.get('api_v2_host'));
+    const u = new URL(path, base);  // `path` may be a next_href: a full api-v2 URL
+    if (u.origin !== base.origin) throw new Error('unexpected API address');
+    for (const [k, v] of Object.entries(params || {})) u.searchParams.set(k, v);
+    u.searchParams.set('client_id', m.config.get('client_id'));
+    const headers = { Accept: 'application/json' };
+    if (m.auth.isLoggedIn()) headers.Authorization = 'OAuth ' + m.auth.getAuthToken();
+    const r = await fetch(u, { headers });
+    if (!r.ok) throw new Error('SoundCloud answered ' + r.status);
+    return r.json();
+  }
+
+  const raw = new Map();  // 'track:123' -> API object, so a play needn't ask again
+  function keep(kind, o) {
+    raw.delete(kind + ':' + o.id);
+    raw.set(kind + ':' + o.id, o);
+    if (raw.size > 6000) raw.delete(raw.keys().next().value);
+    return o;
+  }
+  const wait = ms => new Promise(r => setTimeout(r, ms));
+  const playableJson = t => t.policy !== 'SNIP' && t.policy !== 'BLOCK';
+  const playable = s => !s.isSnippetized() && !s.isBlocked();  // SoundCloud's own sound filter
+  const plural = (n, w) => n + ' ' + w + (n === 1 ? '' : 's');
+  const SET_TYPES = { album: 'Album', ep: 'EP', single: 'Single', compilation: 'Compilation' };
+
+  function trackItem(t) {
+    keep('track', t);
+    return {
+      kind: 'track', id: t.id, title: t.title || '',
+      artist: (t.publisher_metadata && t.publisher_metadata.artist) || (t.user && t.user.username) || '',
+      art: artwork(t, 't120x120'), duration: (t.full_duration || t.duration || 0) / 1000, playable: playableJson(t),
+      note: t.policy === 'SNIP' ? 'Preview only' : t.policy === 'BLOCK' ? 'Not available' : '',
+    };
+  }
+  function setItem(p, kind) {  // playlists, albums and SoundCloud's own mixes
+    keep(kind, p);
+    const n = p.track_count != null ? p.track_count : (p.tracks || []).length;
+    const type = kind === 'system-playlist' ? 'Mix' : SET_TYPES[p.set_type] || (p.is_album ? 'Album' : 'Playlist');
+    return {
+      kind, id: p.id, title: p.title || p.short_title || '', artist: (p.user && p.user.username) || p.made_for_username || '',
+      art: artwork({ artwork_url: p.artwork_url || p.calculated_artwork_url, user: p.user }, 't120x120'),
+      note: type + (n ? ' · ' + plural(n, 'track') : ''),
+    };
+  }
+  function userItem(u) {
+    keep('user', u);
+    return {
+      kind: 'user', id: u.id, title: u.username || '', artist: [u.city, u.country_code].filter(Boolean).join(', '),
+      art: artwork({ artwork_url: u.avatar_url }, 't120x120'),
+      note: u.track_count != null ? 'Artist · ' + plural(u.track_count, 'track') : 'Artist',
+    };
+  }
+  function item(o) {
+    if (o.kind === 'track') return trackItem(o);
+    if (o.kind === 'playlist') return setItem(o, 'playlist');
+    if (o.kind === 'system-playlist') return setItem(o, 'system-playlist');
+    if (o.kind === 'user') return userItem(o);
+    return null;
+  }
+
+  // The signed-in user's likes, playlists and history: fetched whole, then
+  // filtered here as you type (SoundCloud's own likes filter works the same
+  // way). The first load answers after a few seconds with what it has so far
+  // ("partial"); later ones show the last copy while it is refreshed.
+  const lists = {};  // scope -> {items, at, loading}
+  const LIST_TTL = 5 * 60 * 1000;
+  const PAGES = {
+    likes: uid => ['users/' + uid + '/track_likes', o => o.track],
+    playlists: () => ['me/library/all', o => o.playlist || o.system_playlist],
+    history: () => ['me/play-history/tracks', o => o.track],
+  };
+  async function loadList(scope, into) {
+    const [path, pick] = PAGES[scope](modules().auth.currentUserId());
+    let url = path, params = { limit: 200, linked_partitioning: 1 };
+    for (let page = 0; url && page < 40; page++) {  // 8000 likes at most
+      const j = await api(url, params);
+      params = {};
+      for (const o of j.collection || []) { const x = pick(o); if (x && x.id != null) into.push(x); }
+      url = j.next_href;
+    }
+  }
+  async function library(scope) {
+    if (!modules().auth.isLoggedIn()) throw new Error('Sign in to SoundCloud in the browser to see your ' + scope);
+    const l = lists[scope] = lists[scope] || { items: [], ready: false, stale: false, at: 0, loading: null };
+    if (!l.loading && (!l.ready || l.stale || Date.now() - l.at > LIST_TTL)) {
+      const fresh = [];
+      if (!l.ready) l.items = fresh;  // the first load fills in place, to show what has arrived
+      l.stale = false;
+      l.loading = loadList(scope, fresh)
+        .then(() => Object.assign(l, { items: fresh, ready: true, at: Date.now() }))
+        .finally(() => { l.loading = null; });
+      l.loading.catch(() => {});  // a refresh failing in the background just keeps the last copy
+    }
+    if (!l.ready) await Promise.race([l.loading, wait(3500)]);  // throws if the first load failed
+    return { items: l.items, partial: !l.ready };
+  }
+
+  const fold = s => (s || '').normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase();
+  function matches(o, words) {
+    const text = fold([o.title, o.short_title, o.user && o.user.username, o.publisher_metadata && o.publisher_metadata.artist,
+                       o.made_for_username].join(' '));
+    return words.every(w => text.includes(w));
+  }
+
+  const PER_PAGE = 30;
+  async function search(c) {
+    const q = String(c.q || '').trim(), offset = Math.max(0, c.offset | 0);
+    if (c.scope === 'all') {
+      if (!q) return { items: [] };
+      const j = await api('search', { q, limit: PER_PAGE, offset });
+      const items = (j.collection || []).map(item).filter(Boolean);
+      return { items, more: !!j.next_href && (j.collection || []).length === PER_PAGE };
+    }
+    if (!PAGES[c.scope]) throw new Error('unknown list');
+    const { items, partial } = await library(c.scope);
+    const words = fold(q).split(/\s+/).filter(Boolean), seen = new Set(), hits = [];
+    for (const o of items) {
+      const key = (o.kind || 'track') + ':' + o.id;
+      if (seen.has(key) || !matches(o, words)) continue;  // history lists a track once per play
+      seen.add(key);
+      hits.push(o);
+    }
+    const page = hits.slice(offset, offset + 100).map(o => item(Object.assign({ kind: 'track' }, o))).filter(Boolean);
+    return { items: page, more: hits.length > offset + 100, partial, total: hits.length, loaded: items.length };
+  }
+
+  // A playlist (or mix) with all its tracks: the API sends only the first few in
+  // full, the rest as bare ids to look up 50 at a time.
+  async function fullSet(kind, id) {
+    const p = await api(kind === 'system-playlist' ? 'system-playlists/' + encodeURIComponent(id) : 'playlists/' + id, { representation: 'full' });
+    const tracks = (p.tracks || []).slice(0, 1000);
+    const bare = tracks.filter(t => !t.title).map(t => t.id), got = new Map();
+    for (let i = 0; i < bare.length; i += 50) {
+      for (const t of await api('tracks', { ids: bare.slice(i, i + 50).join(',') })) got.set(t.id, t);
+    }
+    p.tracks = tracks.map(t => (t.title ? t : got.get(t.id))).filter(Boolean);  // deleted tracks never come back
+    p.track_count = p.tracks.length;
+    return keep(kind, p);
+  }
+
+  async function open(c) {
+    if (c.kind === 'user') {
+      const u = raw.get('user:' + c.id) || await api('users/' + c.id);
+      const tracks = [];
+      let url = 'users/' + c.id + '/tracks', params = { limit: 100, linked_partitioning: 1 };
+      for (let page = 0; url && page < 3 && tracks.length < 300; page++) {
+        const j = await api(url, params);
+        params = {};
+        tracks.push(...(j.collection || []).filter(t => t.kind === 'track'));
+        url = j.next_href;
+      }
+      return Object.assign(userItem(u), { items: tracks.map(trackItem) });
+    }
+    const p = await fullSet(c.kind, c.id);
+    return Object.assign(setItem(p, c.kind), { items: p.tracks.map(trackItem) });
+  }
+
+  // SoundCloud keeps one model per id: `new Sound(json)` hands back the model the
+  // page already has (with the queue, likes, ...) or makes it from our data.
+  async function soundModel(id) {
+    let t = raw.get('track:' + id);
+    if (!t || !t.title) t = keep('track', await api('tracks/' + id));
+    return new (modules().Sound)(t);
+  }
+  async function setModel(kind, id) {
+    const m = modules();
+    const p = await fullSet(kind, id);
+    for (const t of p.tracks) new m.Sound(t).release();  // fill in tracks the page knew only by id
+    const Model = kind === 'system-playlist' ? m.SystemPlaylist : m.Playlist;
+    if (!Model) throw new Error("This SoundCloud version can't play mixes from the remote");
+    return new Model(p);
+  }
+  const context = () => ({ restoreUrl: location.pathname, sourceInfo: {}, layoutInfo: {} });
+  const NOT_PLAYABLE = 'SoundCloud only has a preview of that here';
+
+  async function playNow(c) {
+    const p = playManager();
+    let source, target;
+    if (c.kind === 'track') {
+      target = await soundModel(c.id);
+      // tapped inside a playlist: play the playlist from there, as soundcloud.com does
+      source = c.inKind ? await setModel(c.inKind, c.in) : target;
+      if (source !== target) target = source.getSounds().find(s => s.id === c.id) || target;
+    } else {
+      source = await setModel(c.kind, c.id);
+      target = source.getSounds().find(playable);
+    }
+    if (!target || !playable(target)) throw new Error(NOT_PLAYABLE);
+    p.playSource(source, target, context(), { userInitiated: true });
+    if (p.getCurrentSound() !== target) throw new Error("SoundCloud didn't switch to it");
+    // answer once it really plays, so the phone shows the right state at once
+    for (let i = 0; i < 20 && !p.isPlaying(); i++) await wait(100);
+    if (!p.isPlaying() && autoplay() && autoplay() !== 'allowed') {
+      throw new Error('The browser is blocking playback: click the SoundCloud tab once, or allow autoplay for soundcloud.com');
+    }
+    return { ok: true };
+  }
+
+  async function playNext(c) {
+    const p = playManager();
+    const source = c.kind === 'track' ? await soundModel(c.id) : await setModel(c.kind, c.id);
+    const add = source.getSounds().filter(playable);
+    if (!add.length) throw new Error(NOT_PLAYABLE);
+    // each goes in after the Next up items already waiting, so a playlist keeps its order
+    for (const s of add) p.injectExplicitQueueItem(p.createExplicitQueueItem(source, s, context()));
+    const what = c.kind === 'track' ? (source.get('title') || 'Track') : plural(add.length, 'track');
+    return { ok: true, notice: what + ' added to Next up' };
+  }
+
+  const ASYNC = { search, open, playnow: playNow, playnext: playNext };  // commands that answer with data
+  const replies = [];  // their answers, sent with the next report
 
   let done = 0;  // last command finished, reported back as "ack"
   function report() {
     let s;
     try { s = state(); } catch (e) { s = { ready: false, error: String(e) }; }
     s.ack = done;
-    document.dispatchEvent(new CustomEvent('scremote-state', { detail: JSON.stringify(s) }));
+    s.canPause = true;  // knows "pause" (older versions only toggle)
+    if (!WIDGET) {
+      try { s.search = !!modules(); s.signedIn = s.search && mods.auth.isLoggedIn(); } catch (e) { s.search = false; }
+    }
+    if (replies.length) s.replies = replies.splice(0);
+    document.dispatchEvent(new CustomEvent(EV + '-state', { detail: JSON.stringify(s) }));
   }
-  document.addEventListener('scremote-poke', report);  // the relay asks; we answer right away
+  document.addEventListener(EV + '-poke', report);  // the relay asks; we answer right away
 
   const liked = () => {
     const b = document.querySelector('.playbackSoundBadge__like');
     return b ? b.classList.contains('sc-button-selected') : null;
   };
 
-  document.addEventListener('scremote-cmd', e => {
+  document.addEventListener(EV + '-cmd', e => {
     let c;
     try { c = JSON.parse(e.detail); } catch (err) { return; }
+    if (Object.prototype.hasOwnProperty.call(ASYNC, c.cmd)) {
+      const answer = data => {
+        replies.push({ seq: c.seq, data });
+        document.dispatchEvent(new CustomEvent(EV + '-reply'));
+      };
+      (async () => {
+        if (!modules()) throw new Error(WIDGET ? "An embedded player can't search" : "Couldn't find SoundCloud's player in this tab");
+        return ASYNC[c.cmd](c);
+      })().then(answer, err => { console.warn('[sc-remote]', err); answer({ error: String((err && err.message) || err) }); });
+      return;
+    }
     const before = liked();
     try { run(c); } catch (err) { console.warn('[sc-remote]', err); }
     if (c.cmd === 'like') {
@@ -296,16 +564,17 @@ function bandcampMain() {
     }
   }
 
+  const EV = 'scremote__PORT__';
   let done = 0;  // last command finished, reported back as "ack"
   function report() {
     let s;
     try { s = state(); } catch (e) { s = { ready: false, error: String(e) }; }
     s.ack = done;
-    document.dispatchEvent(new CustomEvent('scremote-state', { detail: JSON.stringify(s) }));
+    document.dispatchEvent(new CustomEvent(EV + '-state', { detail: JSON.stringify(s) }));
   }
-  document.addEventListener('scremote-poke', report);  // the relay asks; we answer right away
+  document.addEventListener(EV + '-poke', report);  // the relay asks; we answer right away
 
-  document.addEventListener('scremote-cmd', e => {
+  document.addEventListener(EV + '-cmd', e => {
     let c;
     try { c = JSON.parse(e.detail); } catch (err) { return; }
     try { run(c); } catch (err) { console.warn('[sc-remote]', err); }
@@ -319,6 +588,7 @@ function bandcampMain() {
   if (window.top !== window && !WIDGET) return;  // only the main page, never ad/login iframes
   const SITE = /(^|\.)bandcamp\.com$/.test(location.hostname) ? 'bandcamp' : 'soundcloud';
   const SERVER = 'http://127.0.0.1:__PORT__';
+  const EV = 'scremote__PORT__';
   const TAB = Math.random().toString(36).slice(2, 10);
   const gmRequest = typeof GM_xmlhttpRequest === 'function' ? GM_xmlhttpRequest
     : (typeof GM !== 'undefined' && GM.xmlHttpRequest);
@@ -337,7 +607,18 @@ function bandcampMain() {
   }
 
   function runAll(cmds) {
-    for (const c of cmds || []) document.dispatchEvent(new CustomEvent('scremote-cmd', { detail: JSON.stringify(c) }));
+    for (const c of cmds || []) document.dispatchEvent(new CustomEvent(EV + '-cmd', { detail: JSON.stringify(c) }));
+  }
+  const ASKS = ['search', 'open', 'playnow', 'playnext'];  // answered with data once SoundCloud has replied
+  function settle(cmds) {
+    // let the player settle, then report back (that confirms the command); a
+    // search waits for its answer instead, but not so long the server thinks we're gone
+    if (!cmds.some(c => ASKS.includes(c.cmd))) return sleep(350);
+    return new Promise(resolve => {
+      const done = () => { clearTimeout(timer); document.removeEventListener(EV + '-reply', done); resolve(); };
+      const timer = setTimeout(done, 5000);
+      document.addEventListener(EV + '-reply', done);
+    });
   }
   const parse = r => { try { return JSON.parse(r); } catch (e) { return null; } };
   let playedAt = 0;  // when this page last played, so a restarted server knows which tab was in use
@@ -347,9 +628,9 @@ function bandcampMain() {
   function snapshot() {
     let st = null;
     const grab = e => { st = e.detail; };
-    document.addEventListener('scremote-state', grab);
-    document.dispatchEvent(new CustomEvent('scremote-poke'));
-    document.removeEventListener('scremote-state', grab);
+    document.addEventListener(EV + '-state', grab);
+    document.dispatchEvent(new CustomEvent(EV + '-poke'));
+    document.removeEventListener(EV + '-state', grab);
     const s = parse(st) || { ready: false };  // module not loaded yet
     if (s.playing) playedAt = Date.now() / 1000;
     s.playedAt = playedAt;
@@ -370,7 +651,7 @@ function bandcampMain() {
       if (!r) { await sleep(3000); continue; }  // server not running (yet)
       if (r.cmds && r.cmds.length) {
         runAll(r.cmds);
-        await sleep(350);  // let the player settle, then report back (that confirms the command)
+        await settle(r.cmds);
       } else if (Date.now() - t0 < 500) {
         await sleep(1000);  // an older server answers at once; don't spin
       }
