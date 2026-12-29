@@ -42,8 +42,22 @@ caffeinate -i ~/.sc-remote/bin/python remote_sc.py
 
 Scan the QR code with your phone. Tip: "Add to Home Screen" for an app-like
 remote. The link contains an access token, saved in `~/.sc_remote_token`, so the
-bookmark keeps working across restarts. Give the Mac a fixed address in your
-router so the link never changes; if it does change, the terminal prints the new one.
+bookmark keeps working across restarts.
+
+### Which link to bookmark
+
+The Mac's IP address changes now and then, so the QR code avoids it. The terminal
+prints up to three links, the most lasting first:
+
+1. **Tailscale address** (`100.x.y.z`), when [Tailscale](https://tailscale.com/)
+   runs on the Mac. It never changes and works on any network, encrypted, but
+   the phone needs Tailscale switched on too.
+2. **The Mac's name** (`Your-Mac.local`), on the same Wi-Fi. It only changes if you
+   rename the Mac. Some Android phones don't look up `.local` names, particularly
+   with a VPN on.
+3. **The plain IP address**, as a last resort. To keep it from changing, reserve it in
+   your router, and set System Settings → Wi-Fi → Details → **Private Wi-Fi address**
+   to Fixed or Off: with Rotating, the router takes the Mac for a new device each time.
 
 Closing the lid still puts the Mac to sleep (`caffeinate -i` only blocks idle
 sleep). The phone shows "Can't reach the Mac" meanwhile and reconnects by itself
@@ -98,11 +112,12 @@ The server switches between all of these automatically.
 - The userscript endpoints accept only connections from the Mac itself carrying
   a custom header, so other devices and ordinary web pages can't use them.
 - Plain HTTP on your local network. Intended for a trusted home Wi-Fi.
-- With a VPN on, allow local network (LAN) connections in the VPN app, or the
+- With a VPN other than Tailscale on, allow local network (LAN) connections in the VPN app, or the
   phone can't reach the Mac.
 
 ## Caveats
 
+- Port 8765 must be free. If another program has it, the remote says so and exits.
 - The userscript depends on SoundCloud's internal (undocumented) code and on
   Bandcamp's page layout. A site update can break it; the remote then falls back
   to basic mode.

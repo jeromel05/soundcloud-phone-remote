@@ -42,7 +42,9 @@ Userscript (once, for full mode)
      in that browser on the Mac and click Install.
   3. Reload any open SoundCloud / Bandcamp tabs.
 
-Then scan the QR code / open the printed URL on your phone (same Wi-Fi).
+Then scan the QR code / open the printed URL on your phone. The link uses the
+Mac's Tailscale address if Tailscale is on, else its .local name (same Wi-Fi);
+neither changes when the router gives the Mac a new IP address.
 Tip: "Add to Home Screen" on the phone for an app-like remote. The access
 token is saved in ~/.sc_remote_token so the bookmark keeps working.
 
@@ -54,6 +56,8 @@ Permissions macOS will ask for
   - Firewall "accept incoming connections": allow.
 """
 
+import ctypes
+import ipaddress
 import itertools
 import json
 import re
@@ -85,9 +89,8 @@ PORT = DEFAULT_PORT
 
 # --- access token (persisted so a home-screen bookmark keeps working) --------
 TOKEN_FILE = Path.home() / ".sc_remote_token"
-if TOKEN_FILE.exists():
-    TOKEN = TOKEN_FILE.read_text().strip()
-else:
+TOKEN = TOKEN_FILE.read_text().strip() if TOKEN_FILE.exists() else ""
+if not TOKEN:  # first run, or an emptied file: an empty token would let everyone in
     TOKEN = secrets.token_urlsafe(8)
     TOKEN_FILE.write_text(TOKEN)
     TOKEN_FILE.chmod(0o600)
@@ -863,6 +866,7 @@ const T = new URLSearchParams(location.search).get('t') || '';
 const $ = id => document.getElementById(id);
 const PLAY = 'M8 5v14l11-7z', PAUSE = 'M6 5h4v14H6zm8 0h4v14h-4z';
 let track = null, at = 0, artSrc, queueKey, dragging = null;  // last status + local time it was received
+let errUntil = 0;           // a refused tap's message stays up until then
 let epoch = 0, acting = 0;  // bumped by each tap, and how many taps await their answer
 const last = {};            // source -> {s: its last status, at: when}
 const fmt = s => {
@@ -953,7 +957,8 @@ function show(s){
     if (hasQueue()) renderQueue(s);
     tick();
   }
-  $('err').textContent = s.error || '';
+  if (s.error) { $('err').textContent = s.error; errUntil = Date.now() + 5000; }
+  else if (Date.now() > errUntil) $('err').textContent = '';  // the next poll is at most a second away: leave time to read it
 }
 async function call(path, opts, params, wait){
   // give up after 5s: a sleeping Mac never answers, and hung requests would pile up
@@ -1206,17 +1211,29 @@ document.addEventListener('visibilitychange', () => { if (!document.hidden) poll
 async function stopRemote(){
   if (!confirm('Stop the remote? The music will be paused so the Mac can go to sleep.')) return;
   stopped = true;
-  try { await fetch('/api/shutdown?t=' + encodeURIComponent(T), {method:'POST'}); } catch(e) {}
+  let ok = false;
+  const ctl = new AbortController(), timer = setTimeout(() => ctl.abort(), 15000);
+  try { ok = (await fetch('/api/shutdown?t=' + encodeURIComponent(T), {method:'POST', signal: ctl.signal})).ok; } catch(e) {}
+  clearTimeout(timer);
+  if (!ok) { stopped = false; return show({error: 'Couldn’t stop the remote: no answer from the Mac'}); }
   document.body.classList.add('off');
+  setInterval(async () => {  // started again? then come back by ourselves (a home-screen app has no reload button)
+    try { if ((await fetch('/api/status?t=' + encodeURIComponent(T), {signal: AbortSignal.timeout(4000)})).ok) location.reload(); } catch(e) {}
+  }, 5000);
 }
 </script></body></html>"""
 
 
 # --- HTTP server -------------------------------------------------------------
+stopping = threading.Event()  # set by the phone's "Stop remote"
+
+
 class Handler(BaseHTTPRequestHandler):
+    timeout = 30  # a phone that vanishes mid-request (or connects and says nothing) mustn't hold a thread forever
+
     def _authorized(self) -> bool:
         t = parse_qs(urlparse(self.path).query).get("t", [""])[0]
-        return secrets.compare_digest(t, TOKEN)
+        return secrets.compare_digest(t.encode(), TOKEN.encode())  # as bytes: str must be ASCII
 
     def _send(self, code: int, body, ctype: str = "application/json") -> None:
         data = body.encode() if isinstance(body, str) else body
@@ -1362,15 +1379,12 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(400, json.dumps({"error": "bad parameters"}))
         self._send(200, json.dumps(status(gather(fresh=not tab))))  # a userscript tab has already reported back
 
-    def _text(self, name: str, default: str = "") -> str:
-        return parse_qs(urlparse(self.path).query).get(name, [default])[0]
-
     def _item(self, kind_param: str, id_param: str) -> dict:
         """A search result the phone points at: {"kind", "id"}. Raises ValueError."""
-        kind = self._text(kind_param)
+        kind = self._query(kind_param, "")
         if kind not in ITEM_KINDS:
             raise ValueError(kind)
-        ident = self._text(id_param)
+        ident = self._query(id_param, "")
         if kind == "system-playlist":  # SoundCloud's own mixes go by URN
             if not SYSTEM_URN.fullmatch(ident):
                 raise ValueError(ident)
@@ -1385,15 +1399,15 @@ class Handler(BaseHTTPRequestHandler):
 
     def _ask_command(self, cmd: str) -> dict:
         if cmd == "search":
-            scope = self._text("scope", "all")
+            scope = self._query("scope", "all")
             if scope not in SEARCH_SCOPES:
                 raise ValueError(scope)
-            return {"cmd": cmd, "scope": scope, "q": self._text("q")[:200],
-                    "offset": max(0, min(10000, int(self._text("offset", "0"))))}
+            return {"cmd": cmd, "scope": scope, "q": self._query("q", "")[:200],
+                    "offset": max(0, min(10000, int(self._query("offset", "0"))))}
         c = dict(self._item("kind", "id"), cmd=cmd)
         if c["kind"] not in self.ASK_KINDS[cmd]:
             raise ValueError(c["kind"])
-        if cmd == "playnow" and self._text("inKind"):  # a track tapped inside a playlist
+        if cmd == "playnow" and self._query("inKind", ""):  # a track tapped inside a playlist
             within = self._item("inKind", "in")
             if c["kind"] != "track" or within["kind"] not in ("playlist", "system-playlist"):
                 raise ValueError(within["kind"])
@@ -1438,7 +1452,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _shutdown(self):
         """The phone's "Stop remote": pause whatever plays (a Mac playing audio
-        won't sleep), reply, then end serve_forever() - same as Ctrl+C."""
+        won't sleep), reply, then let main() finish - same as Ctrl+C."""
         g = gather(fresh=True)
         for site in BRIDGE_SITES:
             if g["playing"][site]:
@@ -1451,7 +1465,7 @@ class Handler(BaseHTTPRequestHandler):
             media_key(NX_KEYTYPE["playpause"])
         self._send(200, json.dumps({"stopped": True}))
         print("\nStopped from the phone.", flush=True)
-        threading.Thread(target=self.server.shutdown, daemon=True).start()
+        stopping.set()
 
     def log_message(self, *args):
         pass  # keep the terminal quiet
@@ -1497,32 +1511,85 @@ def lan_ip() -> str:
         s.close()
 
 
-def print_link(ip: str) -> None:
-    url = f"http://{ip}:{PORT}/?t={TOKEN}"
-    print(f"  Open on your phone:  {url}\n")
+def tailscale_ip() -> str:
+    """This Mac's Tailscale address, or "". It stays the same on every network."""
+    try:
+        out = subprocess.run(["ifconfig"], capture_output=True, text=True, timeout=2).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    # other VPNs use utun interfaces too; 100.64.0.0/10 on one is Tailscale's
+    for ip in re.findall(r"^\s+inet (\S+) -->", out, re.M):
+        if ipaddress.ip_address(ip) in ipaddress.ip_network("100.64.0.0/10"):
+            return ip
+    return ""
+
+
+def bonjour_name() -> str:
+    """This Mac's name on the local network ("Janes-MacBook.local"), or ""."""
+    try:
+        name = subprocess.run(["scutil", "--get", "LocalHostName"], capture_output=True, text=True, timeout=2).stdout.strip()
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    return name and name + ".local"
+
+
+def advertise() -> bool:
+    """Register the remote with Bonjour. macOS only answers for the Mac's .local
+    name while some service is registered, so without this the name may not
+    resolve. The registration ends with this process."""
+    try:
+        register = ctypes.CDLL("/usr/lib/libSystem.B.dylib").DNSServiceRegister
+        register.restype = ctypes.c_int32
+        register.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_uint32, ctypes.c_uint32, *[ctypes.c_char_p] * 4,
+                             ctypes.c_uint16, ctypes.c_uint16, *[ctypes.c_void_p] * 3]
+        return register(ctypes.byref(ctypes.c_void_p()), 0, 0, b"SC Remote", b"_sc-remote._tcp", None, None,
+                        socket.htons(PORT), 0, None, None, None) == 0
+    except (OSError, AttributeError):
+        return False
+
+
+def link_hosts(named: bool) -> list:
+    """[(address, what to know about it), ...] for the phone's link, the most
+    lasting first. The plain IP comes last: it changes with the network."""
+    hosts = [(tailscale_ip(), "needs Tailscale on on the phone; never changes, works on any network"),
+             (named and bonjour_name(), "same Wi-Fi; stays the same when the Mac's IP address changes"),
+             (lan_ip(), "same Wi-Fi; stops working when the Mac's IP address changes")]
+    return [(h, note) for h, note in hosts if h]
+
+
+def print_links(hosts: list) -> None:
+    url = "http://{}:%d/?t=%s" % (PORT, TOKEN)
+    print(f"  Open on your phone:  {url.format(hosts[0][0])}\n    ({hosts[0][1]})\n")
     try:
         import qrcode
         qr = qrcode.QRCode(border=1)
-        qr.add_data(url)
+        qr.add_data(url.format(hosts[0][0]))
         qr.print_ascii(invert=True)
     except ImportError:
         pass
+    if hosts[1:]:
+        print("  If that doesn't open:")
+        for host, note in hosts[1:]:
+            print(f"    {url.format(host)}\n      ({note})")
+        print()
 
 
-def watch_ip() -> None:
-    """A laptop can wake up with a new address (other Wi-Fi, new DHCP lease);
-    the phone's link then stops working, so print the new one."""
-    last = lan_ip()
+def watch_links(named: bool, last: list) -> None:
+    """Print new links when the one in the QR code changes (Tailscale switched on
+    or off, the Mac renamed, or a new IP address when that's all we have)."""
     while True:
         time.sleep(15)
-        ip = lan_ip()
-        if ip == "127.0.0.1":  # offline / asleep: wait for the network
+        hosts = link_hosts(named)
+        if hosts[-1][0] == "127.0.0.1":  # offline / asleep: wait for the network
             continue
-        if ip != last:
-            print(f"\nThis Mac's network address changed ({last} -> {ip}). New link:", flush=True)
-            print_link(ip)
-            sys.stdout.flush()
-        last = ip
+        if hosts[0][0] != last[0][0]:
+            print("\nThe link for your phone changed:", flush=True)
+            print_links(hosts)
+        elif hosts[-1][0] != last[-1][0]:
+            print(f"\nThis Mac's IP address changed ({last[-1][0]} -> {hosts[-1][0]}). "
+                  f"The link with {hosts[0][0]} still works.")
+        sys.stdout.flush()
+        last = hosts
 
 
 def main():
@@ -1530,27 +1597,35 @@ def main():
         print("!  Your terminal lacks Accessibility permission - media keys (basic mode) won't work.\n"
               "   System Settings > Privacy & Security > Accessibility, enable it, then restart.\n")
 
-    try:
-        server = Server(("0.0.0.0", PORT), Handler)
-    except OSError as e:
-        sys.exit(f"Can't listen on port {PORT} ({e.strerror}). Is the remote already running?")
+    # Also listen on 127.0.0.1 by name. macOS lets another program take just that
+    # address while we hold 0.0.0.0, and the userscript would then talk to it instead.
+    servers = []
+    for host in ("127.0.0.1", "0.0.0.0"):
+        try:
+            servers.append(Server((host, PORT), Handler))
+        except OSError as e:
+            sys.exit(f"Can't listen on port {PORT} ({e.strerror}). Is the remote, or another program, already using it?\n"
+                     f"See which:  lsof -nP -iTCP:{PORT} -sTCP:LISTEN")
+    for server in servers:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
 
+    named = advertise()
+    hosts = link_hosts(named)
     print("SoundCloud remote running.\n")
-    print_link(lan_ip())
+    print_links(hosts)
     print(f"  Userscript for full mode (open in your browser on this Mac):\n"
-          f"    http://127.0.0.1:{PORT}/sc-remote.user.js\n"
-          f"  Tip: give this Mac a fixed address in your router (FRITZ!Box: Home Network >\n"
-          f"  Network > this Mac > Always assign this network device the same IPv4 address)\n"
-          f"  so the phone link keeps working.\n")
-    print('Ctrl+C (or "Stop remote" on the phone) to stop.')
-    threading.Thread(target=watch_ip, daemon=True).start()
+          f"    http://127.0.0.1:{PORT}/sc-remote.user.js\n")
+    print('Ctrl+C (or "Stop remote" on the phone) to stop.', flush=True)
+    threading.Thread(target=watch_links, args=(named, hosts), daemon=True).start()
 
     try:
-        server.serve_forever()  # returns when the phone asks to stop
+        stopping.wait()
     except KeyboardInterrupt:
         print("\nStopped.")
     finally:
-        server.server_close()
+        for server in servers:
+            server.shutdown()
+            server.server_close()
 
 
 if __name__ == "__main__":
