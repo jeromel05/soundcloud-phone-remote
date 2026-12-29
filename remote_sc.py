@@ -1310,7 +1310,11 @@ class Handler(BaseHTTPRequestHandler):
             # arrives) and then reports again at once: one request per tab, paced
             # by us rather than by the browser's (throttled) timers. Older
             # versions get an immediate reply; their active tab long-polls instead.
-            hold = 1.0 if self._query("hold") else 0
+            # 2.5+ asks for shorter holds during a search, to send its answer promptly.
+            try:
+                hold = max(0.0, min(1.0, float(self._query("hold", "0"))))
+            except ValueError:
+                hold = 1.0
             return self._send(200, json.dumps({"active": active, "cmds": bridge_take(tab, wait=hold)}))
         if not self._authorized():
             return self._send(403, "forbidden", "text/plain")

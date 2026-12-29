@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         SC Remote bridge
 // @namespace    sc-remote.local
-// @version      2.4
+// @version      2.5
 // @description  Lets remote_sc.py show SoundCloud and Bandcamp on your phone, control playback and search SoundCloud.
 // @match        https://soundcloud.com/*
 // @match        https://w.soundcloud.com/player/*
@@ -206,7 +206,7 @@ function pageMain() {
     u.searchParams.set('client_id', m.config.get('client_id'));
     const headers = { Accept: 'application/json' };
     if (m.auth.isLoggedIn()) headers.Authorization = 'OAuth ' + m.auth.getAuthToken();
-    const r = await fetch(u, { headers });
+    const r = await fetch(u, { headers, signal: AbortSignal.timeout(12000) });  // the server stops waiting after 15s
     if (!r.ok) throw new Error('SoundCloud answered ' + r.status);
     return r.json();
   }
@@ -408,8 +408,21 @@ function pageMain() {
     return { ok: true, notice: what + ' added to Next up' };
   }
 
+  const problem = err => (err && err.name === 'TimeoutError' ? 'SoundCloud took too long to answer' : String((err && err.message) || err));
   const ASYNC = { search, open, playnow: playNow, playnext: playNext };  // commands that answer with data
   const replies = [];  // their answers, sent with the next report
+  // Searches may overlap, but plays and "Next up" additions run one by one, in the
+  // order they were tapped, however long SoundCloud takes over each.
+  let turn = Promise.resolve();
+  function inTurn(job) {
+    const asked = Date.now();
+    const mine = turn.then(() => {
+      if (Date.now() - asked > 14000) throw new Error('SoundCloud took too long');  // the phone has given up on it
+      return job();
+    });
+    turn = mine.catch(() => {});
+    return mine;
+  }
 
   let done = 0;  // last command finished, reported back as "ack"
   function report() {
@@ -440,8 +453,9 @@ function pageMain() {
       };
       (async () => {
         if (!modules()) throw new Error(WIDGET ? "An embedded player can't search" : "Couldn't find SoundCloud's player in this tab");
-        return ASYNC[c.cmd](c);
-      })().then(answer, err => { console.warn('[sc-remote]', err); answer({ error: String((err && err.message) || err) }); });
+        const job = () => ASYNC[c.cmd](c);
+        return c.cmd === 'playnow' || c.cmd === 'playnext' ? inTurn(job) : job();
+      })().then(answer, err => { console.warn('[sc-remote]', err); answer({ error: problem(err) }); });
       return;
     }
     const before = liked();
@@ -607,18 +621,19 @@ function bandcampMain() {
   }
 
   function runAll(cmds) {
-    for (const c of cmds || []) document.dispatchEvent(new CustomEvent(EV + '-cmd', { detail: JSON.stringify(c) }));
+    for (const c of cmds || []) {
+      if (ASKS.includes(c.cmd)) { asking++; askingUntil = Date.now() + 15000; }
+      document.dispatchEvent(new CustomEvent(EV + '-cmd', { detail: JSON.stringify(c) }));
+    }
   }
   const ASKS = ['search', 'open', 'playnow', 'playnext'];  // answered with data once SoundCloud has replied
-  function settle(cmds) {
-    // let the player settle, then report back (that confirms the command); a
-    // search waits for its answer instead, but not so long the server thinks we're gone
-    if (!cmds.some(c => ASKS.includes(c.cmd))) return sleep(350);
-    return new Promise(resolve => {
-      const done = () => { clearTimeout(timer); document.removeEventListener(EV + '-reply', done); resolve(); };
-      const timer = setTimeout(done, 5000);
-      document.addEventListener(EV + '-reply', done);
-    });
+  // While SoundCloud works on those we keep reporting, just with shorter holds: the
+  // answer then goes out within moments, and other taps still get through meanwhile.
+  let asking = 0, askingUntil = 0;
+  document.addEventListener(EV + '-reply', () => { asking = Math.max(0, asking - 1); });
+  function holdTime() {
+    if (Date.now() > askingUntil) asking = 0;  // the server has given up on them
+    return asking ? 0.15 : 1;
   }
   const parse = r => { try { return JSON.parse(r); } catch (e) { return null; } };
   let playedAt = 0;  // when this page last played, so a restarted server knows which tab was in use
@@ -640,19 +655,20 @@ function bandcampMain() {
   }
 
   // One request at a time: send our state; the server holds the reply for up to
-  // a second, or answers at once with a command from the phone; repeat. Paced by
-  // network replies rather than timers, so it keeps going in background tabs
+  // a second (less during a search), or answers at once with a command from the
+  // phone; repeat. Paced by network replies rather than timers, so it keeps going in background tabs
   // (whose timers Chrome slows to once a minute), and it never has two requests
   // open (Tampermonkey in Chrome runs a script's requests one after another).
   async function loop() {
     for (;;) {
-      const t0 = Date.now();
-      const r = parse(await http('POST', '/bridge/state?hold=1&tab=' + TAB, snapshot(), 10000));
+      const t0 = Date.now(), hold = holdTime();
+      const r = parse(await http('POST', '/bridge/state?hold=' + hold + '&tab=' + TAB, snapshot(), 10000));
       if (!r) { await sleep(3000); continue; }  // server not running (yet)
       if (r.cmds && r.cmds.length) {
         runAll(r.cmds);
-        await settle(r.cmds);
-      } else if (Date.now() - t0 < 500) {
+        // let the player settle, then report back (that confirms the command)
+        if (r.cmds.some(c => !ASKS.includes(c.cmd))) await sleep(350);
+      } else if (Date.now() - t0 < hold * 500) {
         await sleep(1000);  // an older server answers at once; don't spin
       }
     }
