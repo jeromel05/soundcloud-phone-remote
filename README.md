@@ -1,8 +1,14 @@
 # SoundCloud phone remote
 
+[![Tests](https://github.com/jeromel05/soundcloud-phone-remote/actions/workflows/tests.yml/badge.svg)](https://github.com/jeromel05/soundcloud-phone-remote/actions/workflows/tests.yml)
+
 Control SoundCloud, Bandcamp and movies in VLC on your Mac from your phone, Spotify-Connect style.
 A small Python web server on the Mac serves a remote-control page; open it on
 your phone (same Wi-Fi) by scanning the QR code printed in the terminal.
+
+![The remote on a phone: the player, the Up next queue and the search results](docs/screenshot.png)
+
+*Player, queue and search (made-up music).*
 
 - Cover art, title, artist and a live progress bar
 - Play/pause, next, previous, Mac volume
@@ -118,6 +124,8 @@ The server switches between all of these automatically.
 ```sh
 python3 -m unittest
 ```
+
+GitHub runs them on every push to `main` and every pull request, on macOS with Python 3.9 and 3.14.
 
 ## Security
 
