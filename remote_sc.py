@@ -60,6 +60,7 @@ import ctypes
 import ipaddress
 import itertools
 import json
+import math
 import re
 import secrets
 import socket
@@ -662,6 +663,12 @@ class Handler(BaseHTTPRequestHandler):
     def _query(self, name: str, default=None):
         return parse_qs(urlparse(self.path).query).get(name, [default])[0]
 
+    def _number(self, name: str) -> float:
+        n = float(self._query(name))
+        if not math.isfinite(n):  # float() also takes "nan" and "inf"
+            raise ValueError(n)
+        return n
+
     def do_GET(self):
         path = urlparse(self.path).path
         if path == "/sc-remote.user.js":
@@ -747,7 +754,7 @@ class Handler(BaseHTTPRequestHandler):
             if tab and cmd in SITE_CMDS[src]:
                 c = {"cmd": cmd}
                 if cmd == "seek":
-                    c["pos"] = float(self._query("pos"))
+                    c["pos"] = self._number("pos")
                 elif cmd == "play":
                     c["index"] = int(self._query("index"))
                     if self._query("id"):
@@ -759,9 +766,9 @@ class Handler(BaseHTTPRequestHandler):
                 arg = ""
                 if cmd == "seek":
                     end = max(0, (g["vlc"].get("duration") or 0) - 1)  # seeking past the end stops VLC
-                    arg = str(round(min(max(0.0, float(self._query("pos"))), end)))
+                    arg = str(round(min(max(0.0, self._number("pos")), end)))
                 elif cmd == "skip":
-                    arg = str(round(max(-600.0, min(600.0, float(self._query("by"))))))
+                    arg = str(round(max(-600.0, min(600.0, self._number("by")))))
                 v = vlc(cmd, arg)  # returns VLC's new state; no need to look again
                 if v.get("name"):
                     remember_vlc(v)

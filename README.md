@@ -106,6 +106,19 @@ launches VLC itself; it only shows up once VLC has something open.
 
 The server switches between all of these automatically.
 
+## Files and tests
+
+- `remote_sc.py`: the server
+- `phone.html`: the page it serves to the phone (read at startup, so restart the
+  remote after changing it)
+- `sc_remote.user.js`: the userscript, served to your browser by the remote
+- `test_remote_sc.py`: tests for access control and commands. They use a fake
+  browser, VLC and Now Playing, so they don't touch your players or your link:
+
+```sh
+python3 -m unittest
+```
+
 ## Security
 
 - Phone endpoints require the random access token from the QR code.
