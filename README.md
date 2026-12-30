@@ -142,3 +142,7 @@ python3 -m unittest
 - VLC's scripting doesn't expose its playlist, so movies get no "Up next" list.
 - Headphones with wear detection (AirPods, Sennheiser Smart Pause, ...) pause
   anything that starts while they're not being worn.
+
+## License
+
+[MIT](LICENSE)
